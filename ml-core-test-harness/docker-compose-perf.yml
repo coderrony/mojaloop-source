@@ -1,0 +1,1532 @@
+networks:
+  mojaloop-net:
+    name: mojaloop-net
+    # external: true
+
+services:
+
+  account-lookup-service:
+    image: mojaloop/account-lookup-service:${ACCOUNT_LOOKUP_SERVICE_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${ALS_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/account-lookup-service.js /opt/app/config/default.json && /opt/app/wait4/wait4.js account-lookup-service && npm run migrate && npm run start:all"
+    # ports:
+    #   - "4001:4001"
+    #   - "4002:4002"
+    environment:
+      ## Wait 4 Config script
+      - WAIT4_CONFIG=./wait4.config.perf-als.js
+      # - LOG_LEVEL=error
+      ## Disable Logging by setting LOG_LEVEL to error
+      - LOG_LEVEL=error
+      ## Configuration for EVENT SDK ASYNC OVERRIDES - https://github.com/mojaloop/event-sdk#configuration
+      # - EVENT_SDK_ASYNC_OVERRIDE_EVENTS=""
+      # - EVENT_SDK_ASYNC_OVERRIDE_EVENTS=log,audit,trace
+      ## Disable EVENT SDK LOGs - https://github.com/mojaloop/event-sdk#configuration
+      # - EVENT_SDK_LOG_FILTER=""
+      ## Allows TraceID to be propogated - https://github.com/mojaloop/event-sdk#configuration
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+      ## Disable API Routes from displaying on startup
+      - ALS_DISPLAY_ROUTES=false
+      ## Increase UV Threads for IO Operations - https://nodejs.org/api/cli.html#uv_threadpool_sizesize
+      - UV_THREADPOOL_SIZE=16
+      ## Temporary Cache configuration for v14.2.4-snapshot.3 @ https://github.com/mojaloop/account-lookup-service/pull/461
+      # - NODE_CACHE_ENABLED=true
+    networks:
+      - mojaloop-net
+    depends_on:
+      mysql-als:
+        condition: service_started
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    healthcheck:
+      test: wget -q http://localhost:4001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - account-lookup-service
+      - discovery
+      - all-services
+      - als-test
+
+  mysql-als:
+    image: mysql/mysql-server:${DEP_MYSQL_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    container_name: mysql-als
+    ports:
+      - "3307:3306"
+    volumes:
+      - ./docker/sql-als-init/:/docker-entrypoint-initdb.d/
+    environment:
+      - MYSQL_USER=${DBUSER:-account_lookup}
+      - MYSQL_PASSWORD=${DBPASS:-password}
+      - MYSQL_DATABASE=${DBUSER:-account_lookup}
+      - MYSQL_ALLOW_EMPTY_PASSWORD=true
+    networks:
+      - mojaloop-net
+    healthcheck:
+      test: ["CMD", "mysqladmin" ,"ping", "-h", "mysql-als"]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    profiles:
+      - account-lookup-service
+      - discovery
+      - all-services
+      - als-test
+    ## In memory storage - Ref: https://docs.docker.com/storage/tmpfs/
+    tmpfs:
+      - /var/lib/mysql
+
+  ## Services for Transfer tests
+  central-ledger-migrator:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: 1
+    command: sh -c "npm run migrate"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      ## Wait 4 Config script
+      - WAIT4_CONFIG=./wait4.config.perf-cl.js
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      mysql-cl:
+        condition: service_healthy
+      # objstore:
+      #   condition: service_started
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+      - quotes-test
+
+  central-ledger:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_GENERAL_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_SVC /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/api/index.js"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      ## Wait 4 Config script
+      - WAIT4_CONFIG=./wait4.config.perf-cl.js
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+      # - CLEDG_CACHE__CACHE_ENABLED=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      central-ledger-migrator:
+        condition: service_completed_successfully
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+      - quotes-test
+
+  central-handler-prepare:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_GENERAL_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_PREPARE /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --prepare"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger:
+        condition: service_healthy
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+  central-handler-position:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_POSITION_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_POSITION /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --position"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger:
+        condition: service_healthy
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+  central-handler-position-batch:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_POSITION_BATCH_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_POSITION_BATCH /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --positionbatch"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger-migrator:
+        condition: service_completed_successfully
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - all-services
+      - transfers-test
+
+  central-handler-fulfil:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_GENERAL_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_FULFIL /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --fulfil"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger:
+        condition: service_healthy
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+  central-handler-get:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${CENTRAL_LEDGER_GENERAL_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_GET /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --get"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger:
+        condition: service_healthy
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+
+  # central-handler-timeout:
+  #   image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+  #   command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/central-handlers.js /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --timeout"
+  #   # ports:
+  #   #   - "3001:3001"
+  #   volumes:
+  #      - ./docker/wait4:/opt/app/wait4
+  #      - ./docker/config-modifier:/opt/app/config-modifier
+  #   environment:
+      # - LOG_LEVEL=error
+  #     - CLEDG_MONGODB__DISABLED=true
+  #     - EVENT_SDK_TRACEID_PER_VENDOR=false
+  #   networks:
+  #     - mojaloop-net
+  #   depends_on:
+  #     central-ledger:
+  #       condition: service_healthy
+  #     mysql-cl:
+  #       condition: service_healthy
+  #     kafka:
+  #       condition: service_started
+  #     # objstore:
+  #     #   condition: service_started
+  #   healthcheck:
+  #     test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+  #     timeout: 20s
+  #     retries: 30
+  #     interval: 30s
+  #     start_period: 30s
+  #   user: root
+  #   profiles:
+  #     - central-ledger
+  #     - transfer
+  #     - discovery
+  #     - agreement
+  #     - all-services
+  #     - transfers-test
+
+  # central-handler-get:
+  #   image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+  #   command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/central-handlers.js /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --get"
+  #   # ports:
+  #   #   - "3001:3001"
+  #   volumes:
+  #      - ./docker/wait4:/opt/app/wait4
+  #      - ./docker/config-modifier:/opt/app/config-modifier
+  #   environment:
+      # - LOG_LEVEL=error
+  #     - CLEDG_MONGODB__DISABLED=true
+  #     - EVENT_SDK_TRACEID_PER_VENDOR=false
+  #   networks:
+  #     - mojaloop-net
+  #   depends_on:
+  #     central-ledger:
+  #       condition: service_healthy
+  #     mysql-cl:
+  #       condition: service_healthy
+  #     kafka:
+  #       condition: service_started
+  #     # objstore:
+  #     #   condition: service_started
+  #   healthcheck:
+  #     test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+  #     timeout: 20s
+  #     retries: 30
+  #     interval: 30s
+  #     start_period: 30s
+  #   user: root
+  #   profiles:
+  #     - central-ledger
+  #     - transfer
+  #     - discovery
+  #     - agreement
+  #     - all-services
+  #     - transfers-test
+
+  central-handler-admin:
+    image: mojaloop/central-ledger:${CENTRAL_LEDGER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: 1 # We dont need to scale this unless we are testing funds-in/out
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_CL_HANDLER_ADMIN /opt/app/config/default.json && /opt/app/wait4/wait4.js central-ledger && node src/handlers/index.js handler --admin"
+    # ports:
+    #   - "3001:3001"
+    volumes:
+       - ./docker/wait4:/opt/app/wait4
+       - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - CLEDG_MONGODB__DISABLED=true
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      central-ledger:
+        condition: service_healthy
+      mysql-cl:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      # objstore:
+      #   condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+  quoting-service:
+    image: "mojaloop/quoting-service:${QUOTING_SERVICE_VERSION}"
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/quoting-service-perf.js /opt/app/config/default.json && node src/index.js"
+    deploy:
+      mode: replicated
+      replicas: ${QS_REPLICAS}
+    networks:
+      - mojaloop-net
+    # ports:
+    #   - "3002:3002"
+    #   - "9229:9229"
+    env_file:
+      - .env
+      - perf.env
+    depends_on:
+      mysql-cl:
+        condition: service_healthy
+      central-ledger:
+        condition: service_started
+      kafka:
+        condition: service_started
+      kafka-provisioning:
+        condition: service_completed_successfully
+    environment:
+      ## Allows TraceID to be propogated - https://github.com/mojaloop/event-sdk#configuration
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+      - UV_THREADPOOL_SIZE=20
+    volumes:
+      - ./docker/config-modifier:/opt/app/config-modifier
+    healthcheck:
+      test: wget -q http://0.0.0.0:3002/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - all-services
+      - quotes-test
+
+  quoting-service-handler:
+    image: "mojaloop/quoting-service:${QUOTING_SERVICE_VERSION}"
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/quoting-service-perf.js /opt/app/config/default.json && npm run start:handlers"
+    deploy:
+      mode: replicated
+      replicas: ${QS_REPLICAS}
+    networks:
+      - mojaloop-net
+    env_file:
+      - .env
+      - perf.env
+    depends_on:
+      mysql-cl:
+        condition: service_healthy
+      central-ledger:
+        condition: service_started
+      kafka:
+        condition: service_started
+      quoting-service:
+        condition: service_healthy
+      kafka-provisioning:
+        condition: service_completed_successfully
+    environment:
+      ## Allows TraceID to be propogated - https://github.com/mojaloop/event-sdk#configuration
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+      - UV_THREADPOOL_SIZE=20
+    volumes:
+      - ./docker/config-modifier:/opt/app/config-modifier
+    healthcheck:
+      test: wget -q http://0.0.0.0:3002/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - all-services
+      - quotes-test
+
+  # objstore:
+  #   image: mongo:${DEP_MONGO_VERSION}
+  #   container_name: objstore
+  #   ports:
+  #     - "27017:27017"
+  #   networks:
+  #     - mojaloop-net
+  #   healthcheck:
+  #     test: mongosh --eval 'db.runCommand("ping").ok' localhost:27017/test --quiet
+  #     interval: 10s
+  #     timeout: 10s
+  #     retries: 5
+  #     start_period: 40s
+  #   profiles:
+  #     - central-ledger
+  #     - transfer
+  #     - discovery
+  #     - agreement
+  #     - all-services
+  #     - transfers-test
+
+  kafka-provisioning:
+    container_name: kafka-provisioning
+    networks:
+      - mojaloop-net
+    image: docker.io/bitnamilegacy/kafka:${DEP_KAFKA_VERSION}
+    env_file:
+      - perf.env
+    depends_on:
+      - kafka
+    entrypoint: [ '/bin/sh', '-c' ]
+    command: |
+      "
+      # blocks until kafka is reachable
+      kafka-topics.sh --bootstrap-server kafka:29092 --list
+      echo -e 'Creating kafka topics'
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-prepare --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-position --replication-factor 1 --partitions $$KAFKA_POSITION_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-position-batch --replication-factor 1 --partitions $$KAFKA_POSITION_BATCH_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-fulfil --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-notification-event --replication-factor 1 --partitions $$KAFKA_NOTIFICATION_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-get --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-admin-transfer --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-quotes-post  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-quotes-put  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-quotes-get  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-fx-quotes-post  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-fx-quotes-put  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-fx-quotes-get  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulkquotes-post  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulkquotes-put  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulkquotes-get  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-transfer-position-batch  --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      # kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulk-prepare --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      # kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulk-fulfil --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      # kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulk-processing --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      # kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic topic-bulk-get --replication-factor 1 --partitions $$KAFKA_GENERAL_PARTITIONS_NUM
+      echo -e 'Successfully created the following topics:'
+      kafka-topics.sh --bootstrap-server kafka:29092 --list
+      "
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+
+  kafka:
+    networks:
+      - mojaloop-net
+    image: docker.io/bitnamilegacy/kafka:${DEP_KAFKA_VERSION}
+    container_name: kafka
+    # ports:
+    #   - "9092:9092"
+    environment:
+      # BITNAMI_DEBUG: "yes"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+      KAFKA_ADVERTISED_HOST_NAME: kafka
+      KAFKA_CFG_LISTENERS: CONTROLLER://:9093,LISTENER_DOCKER://kafka:29092,LISTENER_EXTERN://:9092
+      KAFKA_CFG_ADVERTISED_LISTENERS: LISTENER_DOCKER://kafka:29092,LISTENER_EXTERN://localhost:9092
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,LISTENER_DOCKER:PLAINTEXT,LISTENER_EXTERN:PLAINTEXT
+      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: LISTENER_DOCKER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CFG_MESSAGE_MAX_BYTES: 200000000
+      KAFKA_CFG_NODE_ID: 1
+      KAFKA_CFG_PROCESS_ROLES: broker,controller
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+      KAFKA_ENABLE_KRAFT: "true"
+    healthcheck:
+      test: ["CMD" ,"/opt/bitnami/kafka/bin/kafka-broker-api-versions.sh","--bootstrap-server","kafka:9092"]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - sdk-scheme-adapter
+      - inbound-sdk-scheme-adapter
+      - outbound-sdk-scheme-adapter
+      - all-services
+      - transfers-test
+      - quotes-test
+
+  mysql-cl:
+    image: mysql/mysql-server:${DEP_MYSQL_VERSION}
+    container_name: mysql-cl
+    # ports:
+    #   - "3306:3306"
+    # command: "--log-output=TABLE --slow-query-log=1 --long-query-time=0.01"
+    command: "--disable-log-bin"
+    volumes:
+      # Note: this fixes the permissions issue, but docker-compose up will fail on first attempt
+      - ./docker/sql-cl-init/:/docker-entrypoint-initdb.d/
+    environment:
+      - MYSQL_USER=${DBUSER:-central_ledger}
+      - MYSQL_PASSWORD=${DBPASS:-password}
+      - MYSQL_DATABASE=${DBUSER:-central_ledger}
+      - MYSQL_ALLOW_EMPTY_PASSWORD=true
+    networks:
+      - mojaloop-net
+    healthcheck:
+      test: ["CMD", "mysqladmin" ,"ping", "-h", "mysql-cl"]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    profiles:
+      - central-ledger
+      - transfer
+      - discovery
+      - agreement
+      - all-services
+      - transfers-test
+      - quotes-test
+    ## In memory storage - Ref: https://docs.docker.com/storage/tmpfs/
+    tmpfs:
+      - /var/lib/mysql
+
+  ml-api-adapter:
+    image: mojaloop/ml-api-adapter:${ML_API_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${ML_API_ADAPTER_REPLICAS}
+    # container_name: ml-api-adapter
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_ML_API_ADAPTER /opt/app/config/default.json && /opt/app/wait4/wait4.js ml-api-adapter && node src/api/index.js"
+    # ports:
+    #   - "3000:3000"
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    environment:
+      # - LOG_LEVEL=error
+      - EVENT_SDK_TRACEID_PER_VENDOR=false
+      - MLAPI_TRANSFERS__SEND_TRANSFER_CONFIRMATION_TO_PAYEE=false
+    networks:
+      - mojaloop-net
+    depends_on:
+      kafka:
+        condition: service_healthy
+      central-ledger:
+        condition: service_healthy
+    healthcheck:
+      test: wget -q http://localhost:3000/health -O /dev/null || exit 1
+      timeout: 30s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - ml-api-adapter
+      - transfer
+      - all-services
+      - transfers-test
+
+  ml-handler-notification:
+    image: mojaloop/ml-api-adapter:${ML_API_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    deploy:
+      mode: replicated
+      replicas: ${ML_NOTIFICATION_REPLICAS}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/config/default.json /opt/app/config-modifier/configs/$$CONF_ML_HANDLER_NOTIFY /opt/app/config/default.json && /opt/app/wait4/wait4.js ml-api-adapter && node src/handlers/index.js handler --notification"
+    # ports:
+    #   - "3000:3000"
+    #   - "9229:9229"
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    environment: {}
+      # - LOG_LEVEL=error
+    networks:
+      - mojaloop-net
+    depends_on:
+      kafka:
+        condition: service_started
+      central-ledger:
+        condition: service_started
+    healthcheck:
+      test: wget -q http://localhost:3000/health -O /dev/null || exit 1
+      timeout: 30s
+      retries: 30
+      interval: 30s
+      start_period: 30s
+    user: root
+    profiles:
+      - ml-api-adapter
+      - transfer
+      - all-services
+      - transfers-test
+
+  ## Testing Toolkit
+  mojaloop-testing-toolkit:
+    image: mojaloop/ml-testing-toolkit:${TEST_TTK_SVC_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    volumes:
+      - "./docker/ml-testing-toolkit/spec_files:/opt/app/spec_files"
+      - "./docker/ml-testing-toolkit/test-cases:/opt/app/examples"
+    ports:
+      - "4040:4040"
+      - "5050:5050"
+    user: root
+    command:
+      - sh
+      - -c
+      - "npm start"
+    networks:
+      - mojaloop-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z -v localhost 4040"]
+      interval: 5s
+      timeout: 10s
+      start_period: 10s
+      retries: 10
+    profiles:
+      - testing-toolkit
+      - all-services
+      - als-test
+      - transfers-test
+      - quotes-test
+
+  mojaloop-testing-toolkit-ui:
+    image: mojaloop/ml-testing-toolkit-ui:${TEST_TTK_UI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    ports:
+      - "6060:6060"
+    environment:
+      # - API_BASE_URL=http://localhost:5050
+      - AUTH_ENABLED=FALSE
+    command:
+      - sh
+      - /usr/share/nginx/start.sh
+    networks:
+      - mojaloop-net
+    profiles:
+      - testing-toolkit
+      - all-services
+      - als-test
+      - transfers-test
+
+  ttk-provisioning-als:
+    image: mojaloop/ml-testing-toolkit-client-lib:${TEST_TTK_CLI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    volumes:
+      - "./docker/ml-testing-toolkit/test-cases/collections:/opt/app/collections"
+      - "./docker/ml-testing-toolkit/test-cases/environments:/opt/app/environments"
+      - "./reports:/opt/app/reports"
+    depends_on:
+      mojaloop-testing-toolkit:
+        condition: service_healthy
+      account-lookup-service:
+        condition: service_healthy
+    networks:
+      - mojaloop-net
+    command:
+      - sh
+      - -c
+      - "npm run cli -- -u http://mojaloop-testing-toolkit:5050 -l 2 -i collections/provisioning-perf-als -e environments/default-env.json --save-report true --report-format html --report-target file://reports/ttk-provisioning-report.html"
+    user: root
+    profiles:
+      - ttk-provisioning-als
+
+  ttk-provisioning-transfers:
+    image: mojaloop/ml-testing-toolkit-client-lib:${TEST_TTK_CLI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    volumes:
+      - "./docker/ml-testing-toolkit/test-cases/collections:/opt/app/collections"
+      - "./docker/ml-testing-toolkit/test-cases/environments:/opt/app/environments"
+      - "./reports:/opt/app/reports"
+    depends_on:
+      mojaloop-testing-toolkit:
+        condition: service_healthy
+      ml-api-adapter:
+        condition: service_healthy
+      central-ledger:
+        condition: service_healthy
+      central-handler-prepare:
+        condition: service_healthy
+      central-handler-fulfil:
+        condition: service_healthy
+      central-handler-position:
+        condition: service_healthy
+      # central-handler-timeout:
+      #   condition: service_healthy
+      # central-handler-get:
+      #   condition: service_healthy
+      central-handler-admin:
+        condition: service_healthy
+    networks:
+      - mojaloop-net
+    command:
+      - sh
+      - -c
+      - "npm run cli -- -u http://mojaloop-testing-toolkit:5050 -l 2 -i collections/provisioning -e environments/default-env.json --labels std,perf --save-report true --report-format html --report-target file://reports/ttk-provisioning-report.html"
+    user: root
+    profiles:
+      - ttk-provisioning-transfers
+
+  ttk-provisioning-remote-k8s:
+    image: mojaloop/ml-testing-toolkit-client-lib:${TEST_TTK_CLI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+      - perf.override.env
+    volumes:
+      - "./docker/ml-testing-toolkit/test-cases/collections:/opt/app/collections"
+      - "./docker/ml-testing-toolkit/test-cases/environments:/opt/app/environments"
+      - "./reports:/opt/app/reports"
+    depends_on:
+      mojaloop-testing-toolkit:
+        condition: service_healthy
+    networks:
+      - mojaloop-net
+    command:
+      - sh
+      - -c
+      - 'sed -e "s~K6_CALLBACK_FQDN~$$K6_CALLBACK_FQDN~g" -e "s~K6_SCRIPT_ADMIN_ENDPOINT_URL~$$K6_SCRIPT_ADMIN_ENDPOINT_URL~g" -e "s~K6_SCRIPT_ALS_ADMIN_ENDPOINT_URL~$$K6_SCRIPT_ALS_ADMIN_ENDPOINT_URL~g" -e "s~K6_SCRIPT_FSPIOP_ALS_ENDPOINT_URL~$$K6_SCRIPT_FSPIOP_ALS_ENDPOINT_URL~g" -e "s~K6_SCRIPT_FSPIOP_QUOTES_ENDPOINT_URL~$$K6_SCRIPT_FSPIOP_QUOTES_ENDPOINT_URL~g" -e "s~K6_SCRIPT_ORACLE_ENDPOINT_URL~$$K6_SCRIPT_ORACLE_ENDPOINT_URL~g" environments/remote-k8s-env.json > /tmp/env.json && npm run cli -- -u http://mojaloop-testing-toolkit:5050 -l 2 -i collections/provisioning -e /tmp/env.json --report-format html --report-target file://reports/ttk-provisioning-report.html'
+    user: root
+    profiles:
+      - ttk-provisioning-remote-k8s
+
+  ttk-provisioning-quotes:
+    image: mojaloop/ml-testing-toolkit-client-lib:${TEST_TTK_CLI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    volumes:
+      - "./docker/ml-testing-toolkit/test-cases/collections:/opt/app/collections"
+      - "./docker/ml-testing-toolkit/test-cases/environments:/opt/app/environments"
+      - "./reports:/opt/app/reports"
+    depends_on:
+      mojaloop-testing-toolkit:
+        condition: service_healthy
+      central-ledger:
+        condition: service_healthy
+    networks:
+      - mojaloop-net
+    command:
+      - sh
+      - -c
+      - "npm run cli -- -u http://mojaloop-testing-toolkit:5050 -l 2 -i collections/provisioning -e environments/default-env.json --labels std,perf --save-report true --report-format html --report-target file://reports/ttk-provisioning-report.html"
+    user: root
+    profiles:
+      - ttk-provisioning-quotes
+
+  ttk-provisioning-e2e:
+    image: mojaloop/ml-testing-toolkit-client-lib:${TEST_TTK_CLI_VERSION}
+    env_file:
+      - .env
+      - perf.env
+    volumes:
+      - "./docker/ml-testing-toolkit/test-cases/collections:/opt/app/collections"
+      - "./docker/ml-testing-toolkit/test-cases/environments:/opt/app/environments"
+      - "./reports:/opt/app/reports"
+    depends_on:
+      mojaloop-testing-toolkit:
+        condition: service_healthy
+      central-ledger:
+        condition: service_healthy
+      account-lookup-service:
+        condition: service_healthy
+    networks:
+      - mojaloop-net
+    command:
+      - sh
+      - -c
+      - "npm run cli -- -u http://mojaloop-testing-toolkit:5050 -l 2 -i collections/provisioning -e environments/perf-e2e-env.json --labels std,perf --save-report true --report-format html --report-target file://reports/ttk-provisioning-report.html"
+    user: root
+    profiles:
+      - ttk-provisioning-e2e
+
+  als-msisdn-oracle-svc:
+    image: mojaloop/als-msisdn-oracle-svc:${ALS_MSISDN_ORACLE_SVC_VERSION}
+    command: sh -c "/opt/app/config-modifier/run.js /opt/app/dist/config/default.json /opt/app/config-modifier/configs/als-msisdn-oracle-svc.js /opt/app/dist/config/default.json && /opt/app/wait4/wait4.js als-msisdn-oracle-svc && npm run migrate && node ./dist/src/cli.js"
+    networks:
+      - mojaloop-net
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - perf.env
+    environment: {}
+    depends_on:
+      mysql-als:
+        condition: service_healthy
+      central-ledger:
+        condition: service_started
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    healthcheck:
+      test: wget -q http://127.0.0.1:3000/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - all-services
+      - als-test
+      - oracle
+
+
+  sdk-scheme-adapter-api-svc:
+    image: mojaloop/sdk-scheme-adapter:${SDK_SCHEME_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - perf.env
+      - perf.override.env
+    container_name: sdk-scheme-adapter
+    command: yarn nx run modules-api-svc:start
+    # ports:
+    #   - "4000:4000"
+    #   - "4001:4001"
+    networks:
+      - mojaloop-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+      - ./docker/config-modifier:/opt/app/config-modifier
+    healthcheck:
+      test: [
+        "CMD" ,
+        "apk", "add", "--no-cache", "curl", # Install curl
+        "&&",
+        "curl", "-f", "http://localhost:4001" # Check if api is up
+        ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - sdk-scheme-adapter
+
+  perf-sdk-payer:
+    image: mojaloop/sdk-scheme-adapter:${SDK_SCHEME_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - ./envs/perf-sdk-payer.env
+      - perf.env
+      - perf.override.env
+    command: yarn nx run modules-api-svc:start
+    networks:
+      - mojaloop-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+    healthcheck:
+      test: [
+        "CMD" ,
+        "apk", "add", "--no-cache", "curl", # Install curl
+        "&&",
+        "curl", "-f", "http://localhost:4001" # Check if api is up
+        ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  perf-sdk-payee:
+    image: mojaloop/sdk-scheme-adapter:${SDK_SCHEME_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - ./envs/perf-sdk-payee.env
+      - perf.env
+      - perf.override.env
+    command: yarn nx run modules-api-svc:start
+    networks:
+      - mojaloop-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+    healthcheck:
+      test: [
+        "CMD" ,
+        "apk", "add", "--no-cache", "curl", # Install curl
+        "&&",
+        "curl", "-f", "http://localhost:4001" # Check if api is up
+        ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  perf-sdk-fxp:
+    image: mojaloop/sdk-scheme-adapter:${SDK_SCHEME_ADAPTER_VERSION}
+    env_file:
+      - .env
+      - ./envs/perf-sdk-fxp.env
+      - perf.env
+      - perf.override.env
+    command: yarn nx run modules-api-svc:start
+    networks:
+      - mojaloop-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./docker/wait4:/opt/app/wait4
+    healthcheck:
+      test: [
+        "CMD" ,
+        "apk", "add", "--no-cache", "curl", # Install curl
+        "&&",
+        "curl", "-f", "http://localhost:4001" # Check if api is up
+        ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  redis:
+    networks:
+      - mojaloop-net
+    image: "redis:6.2.4-alpine"
+    container_name: redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD" ,"sh", "-c", "redis-cli","ping"]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+
+  sim-perffxp:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffxp.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25000:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - simulators
+      - all-services
+      - als-test
+      - 2dfsp
+      - 4dfsp
+      - 8dfsp
+
+  sim-perffsp-1:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp1.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25001:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - simulators
+      - all-services
+      - als-test
+      - 2dfsp
+      - 4dfsp
+      - 8dfsp
+
+  sim-perffsp-2:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    # deploy:
+    #   mode: replicated
+    #   replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp2.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25002:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - simulators
+      - all-services
+      - als-test
+      - 2dfsp
+      - 4dfsp
+      - 8dfsp
+
+  sim-perffsp-3:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp3.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25003:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 4dfsp
+      - 8dfsp
+
+  sim-perffsp-4:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp4.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25004:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 4dfsp
+      - 8dfsp
+
+  sim-perffsp-5:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp5.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25005:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 8dfsp
+
+  sim-perffsp-6:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp6.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25006:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 8dfsp
+
+  sim-perffsp-7:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp7.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25007:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 8dfsp
+
+  sim-perffsp-8:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - ./envs/perffsp8.env
+      - perf.env
+      - perf.override.env
+    ports:
+      - "25008:3001"
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - 8dfsp
+
+  sim-perf-backend-payer:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - perf.env
+      - perf.override.env
+      - ./envs/perf-backend.env
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  sim-perf-backend-payee:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - perf.env
+      - perf.override.env
+      - ./envs/perf-backend.env
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  sim-perf-backend-fxp:
+    sysctls:
+      # websockets do not have keep-alive, resulting in many TIME_WAIT sockets
+      net.ipv4.tcp_tw_reuse: 1
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    deploy:
+      mode: replicated
+      replicas: 1
+    env_file:
+      - .env
+      - perf.env
+      - perf.override.env
+      - ./envs/perf-backend.env
+    networks:
+      - mojaloop-net
+    environment: {}
+      # - LOG_LEVEL=error
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - fx-sdk-e2e
+
+  sim-fspiop:
+    image: mojaloop/callback-handler-simulator-svc:${TEST_CALLBACK_HAND_SVC_VERSION}
+    env_file:
+      - .env
+      - ./envs/fspiop-sim.env
+    networks:
+      - mojaloop-net
+    environment: {}
+    healthcheck:
+      test: wget -q http://localhost:3001/health -O /dev/null || exit 1
+      timeout: 20s
+      retries: 30
+      interval: 15s
+    user: root
+    profiles:
+      - sdk-scheme-adapter

@@ -1,0 +1,2 @@
+ALTER USER 'central_ledger'@'%' IDENTIFIED WITH mysql_native_password BY '56827767bf618315b852571d7f5ea805ac9c23e4';
+FLUSH PRIVILEGES;
